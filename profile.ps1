@@ -28,6 +28,60 @@ function Import-Profile {
 }
 Set-Alias -Name Reload-Profile -Value Import-Profile
 
+# Choco keeps a package record when its app is removed outside choco (Revo, Settings), and
+# 'choco upgrade all' then reinstalls the app on the next release. Its .registry snapshot
+# names the uninstall keys each package created; all of them gone means the app was removed
+# (ORPHAN) or upgraded by another manager under a new key (DRIFT, same name still installed).
+function Get-ChocoOwnershipIssue {
+    $root = 'C:\ProgramData\chocolatey\.chocolatey'
+    $arpNames = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+        Where-Object DisplayName | ForEach-Object { $_.DisplayName }
+    foreach ($line in choco list --limit-output) {
+        $name, $ver = $line -split '\|'
+        $snap = Join-Path $root "$name.$ver\.registry"
+        if (-not (Test-Path -LiteralPath $snap)) { continue }
+        $keys = @(([xml](Get-Content -LiteralPath $snap -Raw)).registrySnapshot.keys.key)
+        if (-not $keys) { continue }
+        $alive = $false
+        foreach ($k in $keys) {
+            $hiveName, $sub = $k.KeyPath -split '\\', 2
+            $hive = if ($hiveName -eq 'HKEY_CURRENT_USER') { 'CurrentUser' } else { 'LocalMachine' }
+            $view = if ($k.RegistryView -eq 'Registry32') { 'Registry32' } else { 'Registry64' }
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive, $view)
+            $h = $base.OpenSubKey($sub)
+            $base.Close()
+            if ($h) { $h.Close(); $alive = $true; break }
+        }
+        if ($alive) { continue }
+        $stem = ($keys[0].displayName -replace '[\s\-]*v?\d+(\.\d+)+.*$', '').Trim()
+        $state = if ($stem -and ($arpNames | Where-Object { $_ -like "$stem*" })) { 'DRIFT' } else { 'ORPHAN' }
+        [pscustomobject]@{ Package = $name; Version = $ver; State = $state }
+    }
+}
+
+# Choco owns what it can, then scoop, then winget; winget pins keep 'upgrade --all' off choco's apps.
+function Update-App {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    $issues = @(Get-ChocoOwnershipIssue)
+    $orphans = @($issues | Where-Object State -eq 'ORPHAN')
+    if ($issues) { $issues | Format-Table -AutoSize | Out-Host }
+    if ($orphans) {
+        Write-Warning "Removed outside choco; 'choco upgrade all' would reinstall them. Drop the records first:"
+        $orphans | ForEach-Object { Write-Warning "  choco uninstall $($_.Package) -y -n --skip-autouninstaller" }
+        return
+    }
+    if ($PSCmdlet.ShouldProcess('choco, scoop, winget', 'upgrade all')) {
+        choco upgrade all -y
+        scoop update -a
+        winget upgrade --all --include-unknown --accept-package-agreements --accept-source-agreements
+    }
+}
+Set-Alias -Name Update-Apps -Value Update-App
+
 # --- 2. DEVELOPER OPTIMIZATIONS (JS/TS, Python, Git) ---
 function Remove-NodeModulesDirectory {
     [CmdletBinding(SupportsShouldProcess)]
@@ -73,16 +127,19 @@ function gco {
 
 # Fuzzy Process Killer (Type 'kp' to kill a process)
 function kp {
-    $proc = Get-Process | fzf --header "Kill Process" --border --layout=reverse --info=inline --preview 'Get-Process -Id {1} | Select-Object *'
-    if ($proc) {
-        $id = ($proc -split "\s+")[0]
-        Stop-Process -Id $id -Confirm
+    # The ID comes first so it can be read back; fzf runs previews through cmd, where cmdlets do not exist,
+    # so memory and window title are in the row instead.
+    $proc = Get-Process | Sort-Object ProcessName | ForEach-Object {
+        '{0,-8}{1,7:N0} MB  {2}  {3}' -f $_.Id, ($_.WorkingSet64 / 1MB), $_.ProcessName, $_.MainWindowTitle
+    } | fzf --header "Kill Process" --border --layout=reverse --info=inline
+    if ($proc -match '^\s*(\d+)\s') {
+        Stop-Process -Id ([int]$Matches[1]) -Confirm
     }
 }
 
 # Fuzzy File Opener (Type 'fo' to open a file in VS Code)
 function fo {
-    $file = fzf --header "Open File in VS Code" --border --layout=reverse --info=inline --preview 'cat {}'
+    $file = fzf --header "Open File in VS Code" --border --layout=reverse --info=inline --preview 'bat -n --color=always {}'
     if ($file) {
         code $file
     }
@@ -120,10 +177,11 @@ function Update-PowerShell_Override {
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
-    if ($PSCmdlet.ShouldProcess('Microsoft.PowerShell', 'winget upgrade')) {
-        Write-Information -MessageData "Checking for PowerShell updates via winget..." -InformationAction Continue
-        # Using --force to bypass the "different install technology" conflict
-        winget upgrade --id Microsoft.PowerShell --source winget --accept-source-agreements --accept-package-agreements --force
+    # Chocolatey owns PowerShell 7 (powershell-core); winget has a blocking pin on Microsoft.PowerShell
+    if ($PSCmdlet.ShouldProcess('powershell-core', 'choco upgrade')) {
+        Write-Information -MessageData "Upgrading PowerShell 7 via Chocolatey (elevated choco window)..." -InformationAction Continue
+        # visible-window: interactive update he runs himself; choco prints its progress in the elevated window
+        Start-Process -FilePath choco -ArgumentList 'upgrade', 'powershell-core', '-y' -Verb RunAs -Wait
     }
 }
 
@@ -156,3 +214,25 @@ function Set-PredictionSource_Override {
 $minimalisqueEnv = Join-Path $HOME '.config\minimalisque\shell\minimalisque-env.ps1'
 if (Test-Path -LiteralPath $minimalisqueEnv) { . $minimalisqueEnv }
 Remove-Variable minimalisqueEnv
+
+# --- gh dash follows the workspace's GitHub account ---
+# gh resolves the account from GH_CONFIG_DIR (personal account inside the personal
+# workspaces, the other one elsewhere), but gh-dash reads the machine-wide keyring slot, which whichever
+# account logged in last owns. Hand gh-dash the token gh resolves for this directory,
+# for that process only.
+function gh {
+    if ($args.Count -gt 0 -and $args[0] -eq 'dash') {
+        $token = & gh.exe auth token 2>$null
+        if ($token) {
+            $previous = $env:GH_TOKEN
+            $env:GH_TOKEN = $token
+            try { & gh.exe @args }
+            finally {
+                if ($null -eq $previous) { Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue }
+                else { $env:GH_TOKEN = $previous }
+            }
+            return
+        }
+    }
+    & gh.exe @args
+}
